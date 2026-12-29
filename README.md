@@ -4,7 +4,7 @@
 
 Self-contained, production-ready real-time VFX runtime plugin for **Unreal Engine 5.8** built with **Niagara**, a custom **HLSL shader library (`RitualFX.ush`)**, procedural meshes, synchronized audio, actor pooling, dynamic quality tiers, and a single Blueprint/C++ cue entry point.
 
-Created by **Mert Yorulmaz** ([Portfolio](https://mertyorulmaz.github.io/) · [ArtStation](https://www.artstation.com/mertyorulmaz) · [LinkedIn](https://www.linkedin.com/in/mertyorulmaz-dev/) · [Fab Store: Devotia 3D](https://www.fab.com/sellers/Devotia%203D)).
+Created by **Mert Yorulmaz** ([Portfolio](https://mertyorulmaz.github.io/) · [Fab Store: Devotia 3D](https://www.fab.com/sellers/Devotia%203D) · [Instagram @devotiastudio](https://www.instagram.com/devotiastudio/) · [Discord](https://discord.com/invite/N7ujbcKp4W) · [ArtStation](https://www.artstation.com/mertyorulmaz) · [LinkedIn](https://www.linkedin.com/in/mertyorulmaz-dev/)).
 
 | Thousand Seals (Orbital Beam) | Sevenfold Decree (7 Stacked Seals) |
 | :---: | :---: |
