@@ -1,0 +1,35 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0.0",
+	"FriendlyName": "Ritual VFX",
+	"Description": "Self-contained real-time hero ability VFX plugin for Unreal Engine 5: Niagara systems, custom HLSL shader library (RitualFX.ush), data-driven cues, pooling, quality tiers, and synchronized audio.",
+	"Category": "FX",
+	"CreatedBy": "Mert Yorulmaz (Devotia 3D)",
+	"CreatedByURL": "https://mertyorulmaz.github.io/",
+	"DocsURL": "https://github.com/MertYorulmaz/RitualVFX",
+	"MarketplaceURL": "https://www.fab.com/sellers/Devotia%203D",
+	"CanContainContent": true,
+	"IsBetaVersion": false,
+	"IsExperimentalVersion": false,
+	"Installed": false,
+	"EnabledByDefault": false,
+	"Modules": [
+		{
+			"Name": "RitualVFXShaders",
+			"Type": "Runtime",
+			"LoadingPhase": "PostConfigInit"
+		},
+		{
+			"Name": "RitualVFX",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
+		}
+	],
+	"Plugins": [
+		{
+			"Name": "Niagara",
+			"Enabled": true
+		}
+	]
+}

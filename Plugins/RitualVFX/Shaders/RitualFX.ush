@@ -1,0 +1,365 @@
+#pragma once
+// Shared look functions of the Ritual VFX library. Included from material Custom nodes.
+float RV_Smooth(float a, float b, float x) { float t = saturate((x - a) / (b - a + 1e-5)); return t * t * (3 - 2 * t); }
+float RV_Hash(float n) { return frac(sin(n * 127.1 + 3.7) * 43758.5453); }
+float3 RV_Hash3(float n) { return frac(sin(float3(n, n + 17.3, n + 41.9) * float3(127.1, 311.7, 74.7)) * 43758.5453); }
+float RV_Band(float x, float e) { return smoothstep(e - .075, e + .075, x); }
+float RV_Soft(float x, float e, float w) { return smoothstep(e - w, e + w, x); }
+/** The colour language of the library: ink, deep, body, light, hot. Five clear tones that melt into each other over a short distance: painted, not photographed and not outlined. Only the last may bloom. */
+float3 RV_Heat(float h, float3 Ink, float3 Body, float3 Hot, float Gain)
+{
+	float3 c = Ink * .6; c = lerp(c, Body * .62, RV_Band(h, .13)); c = lerp(c, Body * 1.15, RV_Band(h, .34)); c = lerp(c, lerp(Body, Hot, .48) * 1.7, RV_Band(h, .58)); return lerp(c, Hot * (1.1 + Gain * .24), RV_Band(h, .80));
+}
+/** A whole scene in the colour of one spell: luminance picks between a dark and a light of the same family. */
+float3 RV_Flood(float3 c, float3 Lo, float3 Hi) { float l = dot(c, float3(.3, .59, .11)); l = l / (l + .32); return lerp(Lo, Hi, smoothstep(.04, .72, l)) + Hi * 1.6 * smoothstep(.72, .98, l); }
+/** Springy growth 0..1 with one overshoot. */
+float RV_Grow(float t, float len) { float x = saturate(t / len); return x <= 0 ? 0 : 1 + 1.9 * pow(x - 1, 3) + .9 * pow(x - 1, 2); }
+float3 RV_Expand(float3 P, float3 T, float3 Cam, float Side, float Width, float MinPixel)
+{
+	float3 V = Cam - P; float D = length(V); float3 S = cross(normalize(T + 1e-5), V / D); S *= rsqrt(max(dot(S, S), 1e-4));
+	return S * Side * max(Width, D * .0007 * MinPixel);
+}
+void RV_Field(float3 P, float4 A, float4 B, float4 K, inout float3 Push, inout float Frost, inout float Scorch, inout float Edge)
+{
+	if (A.w <= 1) return;
+	float3 ab = B.xyz - A.xyz; float t = saturate(dot(P - A.xyz, ab) / max(dot(ab, ab), 1)); float3 d = P - (A.xyz + ab * t); float r = length(d.xy);
+	float inside = 1 - RV_Smooth(A.w * .82, A.w, r); float q = (r - A.w) / (70 + A.w * .10); float ring = exp(-q * q);
+	Push += K.x * B.w * (ring + inside * .22) * float3(d.xy / max(r, 1), 0);
+	Frost = max(Frost, K.y * B.w * inside); Scorch = max(Scorch, K.z * B.w * (1 - RV_Smooth(A.w * .50, A.w * 1.05, r))); Edge = max(Edge, ring * B.w * (K.y + K.z));
+}
+/** World-scale wave. Returns x = already changed (0..1), y = burning front. */
+float2 RV_Dawn(float3 P, float4 A, float4 B, float4 K)
+{
+	if (A.w <= 1 || K.w <= 0) return 0; float r = length(P.xy - A.xy); float w = 120 + A.w * .05;
+	float q = (r - A.w) / w; return float2(1 - RV_Smooth(A.w - w * 1.6, A.w, r), exp(-q * q)) * K.w * B.w;
+}
+// ==== surface detail and volumes ====
+/** Height gradient of a tiling detail map projected from three sides. Texture: RG normal, B height, A occlusion. Returns height, occlusion; g is dh/dP in the space of P. */
+float2 RV_Tri(Texture2D T, SamplerState S, float3 P, float3 W, float Scale, float Offs, inout float3 g, float Amount)
+{
+	float4 a = Texture2DSample(T, S, P.yz * Scale + Offs), b = Texture2DSample(T, S, P.xz * Scale + Offs * 1.7), c = Texture2DSample(T, S, P.xy * Scale + Offs * 2.3);
+	float2 na = a.xy * 2 - 1, nb = b.xy * 2 - 1, nc = c.xy * 2 - 1;
+	na /= -max(.25, sqrt(saturate(1 - dot(na, na)))); nb /= -max(.25, sqrt(saturate(1 - dot(nb, nb)))); nc /= -max(.25, sqrt(saturate(1 - dot(nc, nc))));
+	g += (W.x * float3(0, na) + W.y * float3(nb.x, 0, nb.y) + W.z * float3(nc, 0)) * Amount;
+	return a.zw * W.x + b.zw * W.y + c.zw * W.z;
+}
+float3 RV_TriWeight(float3 P) { float3 n = abs(normalize(cross(ddx(P), ddy(P)) + 1e-9)); n = n * n * n * n; return n / (n.x + n.y + n.z); }
+/** Surface-gradient bump (Mikkelsen 2010): needs no tangents and no instance transform, only how P and the world move across the pixel. */
+float3 RV_Bump(float3 N, float3 WPos, float3 P, float3 g)
+{
+	float3 dx = ddx(WPos), dy = ddy(WPos), lx = ddx(P), ly = ddy(P); float3 r1 = cross(dy, N), r2 = cross(N, dx); float det = dot(dx, r1); float sc = length(dx) / max(length(lx), 1e-6);
+	float3 sg = sign(det) * sc * (dot(g, lx) * r1 + dot(g, ly) * r2); return normalize(abs(det) * N - sg + N * 1e-12);
+}
+float RV_IGN(float2 p, float f) { p += 5.588238 * (f % 64); return frac(52.9829189 * frac(dot(p, float2(.06711056, .00583715)))); }
+float RV_HG(float c, float g) { float g2 = g * g; return (1 - g2) / (12.566 * pow(max(1 + g2 - 2 * g * c, 1e-3), 1.5)); }
+struct FRVCloud { float3 Sun; float3 SunColor; float3 AmbLow; float3 AmbTop; float Cover; float Dens; float2 Centre; float Hole; float HoleW; float Rim; float Swirl; float SwirlR; float Funnel; float FunnelR; float2 Wind; float4 Flash; float3 FlashColor; float Base; float Top; float2 Axis; float Slit; float SlitTo; float Edge; float4 Ball; float3 BallDir; float Far; };
+/** A body moving through the layer. Air cannot pass through it, so every sample is fetched from where that air stood before the body came:
+    clouds part, are dragged along, pile up on the flanks and close slowly behind. */
+float3 RV_CloudPart(float3 P, FRVCloud C, out float pile, out float open)
+{
+	pile = 0; open = 1; float R = C.Ball.w; if (R < 1) return P; float3 b = P - C.Ball.xyz; float s = -dot(b, C.BallDir); float3 e = s > 0 ? b + C.BallDir * s : b; float sd = length(e) + 1; e /= sd; if (sd > R * 5) return P;
+	float w = s > 0 ? exp(-s / (R * 5.5)) : 1; float Rw = R * lerp(.80, 1, w); float r0 = pow(max(sd * sd * sd - Rw * Rw * Rw * w, 0), .33333); float k = max(sd - Rw, 0) / R;
+	open = lerp(1, smoothstep(Rw * .96, Rw * (1.06 + .55 * saturate(s / (R * 3))), sd), saturate(w * 1.6)); pile = .70 * exp(-pow((sd - Rw * 1.14) / (R * .26), 2)) * w;
+	return P - e * (sd - r0) * exp(-k * .5) - C.BallDir * R * 1.05 * exp(-k * k * 1.7) * w;
+}
+float RV_CloudDensity(Texture3D V, SamplerState S, float3 P, FRVCloud C, out float cov)
+{
+	cov = 0; float pile, open; P = RV_CloudPart(P, C, pile, open); if (open <= 0) return 0; float2 d = P.xy - C.Centre; float r = length(d) + 1; float base = C.Base; if (C.Funnel > 1) base -= C.Funnel * exp(-r * r / (C.FunnelR * C.FunnelR)); float h = (P.z - base) / (C.Top - base); if (h <= 0 || h >= 1) return 0;
+	float a = 0; float2 q = d; if (C.Swirl > .01) { a = C.Swirl * exp(-r / C.SwirlR); float sn, cs; sincos(a, sn, cs); q = float2(d.x * cs - d.y * sn, d.x * sn + d.y * cs); }
+	float ring = pile; if (C.Rim > .01) { float g = (r - C.Hole) / C.HoleW; q *= 1 - .22 * exp(-g * g * .39) * saturate(C.Rim); ring += exp(-g * g) * C.Rim; }
+	float3 u = float3(q + C.Centre + C.Wind, P.z * 1.7) / 30000; float4 n = Texture3DSampleLevel(V, S, u, 0); float keep = open;
+	if (C.Slit > 1) { float along = dot(d, C.Axis), sd = abs(dot(d, float2(-C.Axis.y, C.Axis.x)) + (n.w - .5) * C.Slit * .9); float g = (sd - C.Slit * 1.5) / (C.Slit * .7); ring += exp(-g * g) * C.Rim * step(along, C.SlitTo); keep = max(smoothstep(C.Slit * .55, C.Slit * 1.25, sd), smoothstep(C.SlitTo * .8, C.SlitTo, along)); }
+	if (C.Hole > 1) keep *= smoothstep(C.Hole - C.HoleW, C.Hole + C.HoleW * .15, r); if (keep <= 0) return 0;
+	float shape = saturate(h * 7) * saturate((1 - h) * (1.7 + ring * 2)) * (.78 + .18 * h); if (n.x * shape < 1 - C.Cover * 1.38 - ring * .42 - a * .1) return 0;
+	float big = Texture3DSampleLevel(V, S, u * .31 + .37, 0).x; cov = C.Cover * (.62 + .76 * big) + ring * .42 + saturate(a * .10) * C.Cover; float den = saturate((n.x * shape - (1 - cov)) / max(cov, .05)); if (den <= 0) return 0;
+	float4 f = Texture3DSampleLevel(V, S, u * 5.3 + float3(0, 0, C.Wind.x * 2e-5), 0); float e = lerp(f.y, 1 - f.y, saturate(h * 3)); den = saturate((den - e * .34 * (1 - den * .6)) / .8);
+	return den * C.Dens * keep;
+}
+/** One fetch: enough to know how much cloud lies towards the light. */
+float RV_CloudShade(Texture3D V, SamplerState S, float3 P, FRVCloud C, float cov)
+{
+	float pile, open; P = RV_CloudPart(P, C, pile, open); if (open <= .05) return 0; float h = (P.z - C.Base) / (C.Top - C.Base); if (h <= 0 || h >= 1) return 0; float2 d = P.xy - C.Centre; if (C.Swirl > .01) { float sn, cs; sincos(C.Swirl * exp(-length(d) / C.SwirlR), sn, cs); d = float2(d.x * cs - d.y * sn, d.x * sn + d.y * cs); }
+	return saturate((Texture3DSampleLevel(V, S, float3(d + C.Centre + C.Wind, P.z * 1.7) / 30000, 0).x * saturate(h * 7) * saturate((1 - h) * 1.7) * (.78 + .18 * h) - (1 - cov)) / max(cov, .05)) * C.Dens;
+}
+/** Lit cloud slab. rgb scattered light, a transmittance. dist returns where the light came from, for aerial haze. */
+float4 RV_Clouds(Texture3D V, SamplerState S, float3 Ro, float3 Rd, FRVCloud C, int Steps, float Jitter, out float dist)
+{
+	dist = 1e6; if (Rd.z < .012) return float4(0, 0, 0, 1); float lo = C.Base - C.Funnel; if (C.Ball.w > 1) lo -= clamp(C.Base + C.Ball.w - C.Ball.z, 0, C.Ball.w * 1.05); float t0 = max(0, (lo - Ro.z) / Rd.z), t1 = min((C.Top - Ro.z) / Rd.z, min(190000, C.Far)); if (t1 <= t0) return float4(0, 0, 0, 1); if (t0 > 175000) return float4(0, 0, 0, 1);
+	float3 L = C.Sun; float mu = dot(Rd, L); float ph = lerp(RV_HG(mu, .72), RV_HG(mu, -.18), .45) * 5.2 + .10; float st = (t1 - t0) / Steps, t = t0 + st * Jitter, T = 1, wd = 0, ws = 0; float3 c = 0;
+	[loop] for (int i = 0; i < Steps; ++i)
+	{
+		float3 P = Ro + Rd * t; float cov; float d = RV_CloudDensity(V, S, P, C, cov);
+		if (d > .002)
+		{
+			float od = 0, ls = 520; float3 q = P; [unroll] for (int k = 0; k < 3; ++k) { q += L * ls; od += RV_CloudShade(V, S, q, C, cov) * ls * .85; ls *= 2.3; }
+			float h = saturate((P.z - lo) / (C.Top - lo)); float sh = exp(-od * .0011) * .75 + exp(-od * .00026) * .25; if (C.Ball.w > 1) { float3 bv = C.Ball.xyz - P; float bt = dot(bv, L); if (bt > 0) sh *= .12 + .88 * smoothstep(C.Ball.w * .82, C.Ball.w * 1.25, length(bv - L * bt)); } float pw = 1 - exp(-d * 9); float3 e = C.SunColor * sh * ph * lerp(1, pw, .55) + lerp(C.AmbLow, C.AmbTop, h) * (.55 + .45 * (1 - d));
+			if (C.Flash.w > 0) { float3 f = P - C.Flash.xyz; e += C.FlashColor * C.Flash.w * exp(-dot(f, f) / (5200. * 5200)) * (.4 + d); }
+			if (C.Edge > 0) { float2 q2 = P.xy - C.Centre; float ed = C.Slit > 1 ? exp(-max(abs(dot(q2, float2(-C.Axis.y, C.Axis.x))) - C.Slit * .7, 0) / (C.Slit * .8 + 200)) * step(dot(q2, C.Axis), C.SlitTo) : exp(-abs(length(q2) - C.Hole) / (C.HoleW * .9)); e += C.FlashColor * C.Edge * ed * (.3 + 1.6 * d); }
+			float a = 1 - exp(-d * st * .0021); c += T * a * e; wd += T * a * t; ws += T * a; T *= 1 - a; if (T < .015) break;
+		}
+		t += st;
+	}
+	dist = ws > .001 ? wd / ws : 1e6; return float4(c, T);
+}
+float RV_SMin(float a, float b, float k) { float h = saturate(.5 + .5 * (b - a) / k); return lerp(b, a, h) - k * h * (1 - h); }
+/** A front of dust as heavy air really moves: a thick head that keeps falling over itself, and a low tail behind it. Noise is the same size in every direction
+    and turns with the head. Around the ring it repeats a whole number of times and dissolves into the next tiling while the ring grows. */
+float RV_WallDensity(Texture3D V, SamplerState S, float3 P, float R, float W, float H, float K, float Off, float Turn, bool Fine, out float fz, out float front, out float bill)
+{
+	fz = 0; front = 0; bill = .5; float r = length(P.xy); if (r >= R || r <= R - W) return 0; float an = atan2(P.y, P.x) / 6.2831853; float n0 = .5 + .24 * sin(an * 18.849556 + 1) + .16 * sin(an * 43.982297 + 2.3) + .10 * sin(an * 81.681409 + 4); float Hh = H * (.58 + .55 * n0);
+	float2 f = float2((R - r) / Hh, (P.z + 40) / Hh); fz = f.y; front = f.x; float2 c = f - float2(1.02, .44); float dh = length(c * float2(.86, 1)) - .46; float tail = f.y - .42 * exp(-max(f.x - 1, 0) * Hh / (W * .26)); float d = f.x > .7 ? RV_SMin(dh, tail, .30) : dh; if (d > .52) return 0;
+	float w = 1 - smoothstep(.25, 1.5, length(c)), sn, cs; sincos(Turn * w, sn, cs); float2 g = float2(c.x * cs - c.y * sn, c.y * cs + c.x * sn) * Hh / 2500; float3 q = float3(an * K, g.x + Off * .37, g.y);
+	float4 n = Texture3DSampleLevel(V, S, q * float3(1, 1.2, 1.2), 0); float4 m = Texture3DSampleLevel(V, S, q * float3(2, 2.2, 2.2) + .37, 0); bill = n.x * .60 + m.y * .26 + n.z * .14; return saturate((-d / .46 + (bill - .60) * 2.6) * 7) * saturate((r - R + W) / (.25 * W)) * saturate((R - r) / (.10 * Hh));
+}
+/** rgb scattered, a transmittance. Marched only inside its own shell. */
+float4 RV_Wall(Texture3D V, SamplerState S, float3 Ro, float3 Rd, float tMax, float3 C, float R, float W, float H, float Dens, float Time, int N, float J, float3 Ink, float3 Body, float3 Hot, float Gain, float Heat, float3 Sun)
+{
+	W = max(W, H * 2.1); float3 o = Ro - C; float a = max(dot(Rd.xy, Rd.xy), 1e-5), b = dot(o.xy, Rd.xy), T = 1; float3 c = 0; float Rin = max(R - W, 0); float c0 = dot(o.xy, o.xy); float d1 = b * b - a * (c0 - R * R); if (d1 <= 0) return float4(0, 0, 0, 1); d1 = sqrt(d1); float2 O = float2(-b - d1, -b + d1) / a; float d2 = b * b - a * (c0 - Rin * Rin); float2 I = d2 > 0 ? float2(-b - sqrt(d2), -b + sqrt(d2)) / a : (O.x + O.y) * .5;
+	float z0 = (-140 - o.z) / (abs(Rd.z) < 1e-4 ? 1e-4 : Rd.z), z1 = (H * 1.75 - o.z) / (abs(Rd.z) < 1e-4 ? 1e-4 : Rd.z); float lo = max(0, min(z0, z1)), hi = min(tMax, max(z0, z1));
+	float Kl = log2(max(R, 400) / 1300), Lv = floor(Kl) + (J < frac(Kl) ? 1 : 0), K0 = max(4 * exp2(Lv), 2), Turn = .10 * log(max(R, 300) / 300); float mu = .70 + .55 * pow(saturate(dot(Rd, Sun) * .5 + .5), 4);
+	[loop] for (int k = 0; k < 2; ++k)
+	{
+		float s0 = max(lo, k ? I.y : O.x), s1 = min(hi, k ? O.y : I.x); if (s1 <= s0 || T < .02) continue; float flank = min(1, 1.5 * W / (s1 - s0)); float st = (s1 - s0) / N, t = s0 + st * J;
+		[loop] for (int i = 0; i < N; ++i, t += st)
+		{
+			float3 P = o + Rd * t; float h, u, hx, ux, bl, bx; float d = RV_WallDensity(V, S, P, R, W, H, K0, Lv, Turn, true, h, u, bl) * smoothstep(500, 2700, t); if (d < .004) continue; // whoever stands in it can still see a few steps
+			float od = RV_WallDensity(V, S, P + Sun * H * .13, R, W, H, K0, Lv, Turn, false, hx, ux, bx) * .5 + RV_WallDensity(V, S, P + Sun * H * .40, R, W, H, K0, Lv, Turn, false, hx, ux, bx) * .8; float lit = saturate(exp(-od * 1.4) * mu * .30 + (bl - .74) * 2.6 + .62 * saturate(h * 1.1) - .04);
+			float al = 1 - exp(-d * Dens * flank * st * .050); float he = saturate(exp(-u * 2.2) * 1.1 + d * .35 * (1 - saturate(h))) * Heat; lit = RV_Band(lit, .20) * .42 + RV_Band(lit, .50) * .58; he = RV_Band(he, .30) * .35 + RV_Band(he, .62) * .65; c += T * al * (lerp(Ink, Body, lit) + Hot * he * Gain * .22); T *= 1 - al; if (T < .015) { T = 0; break; }
+		}
+	}
+	return float4(c, T);
+}
+/** One large explosion as a real volume: a ring of fire that rolls inside out while it climbs, its stem, and the foot it leaves on the ground.
+    Own space, 1 = final radius of the cap, z = 0 on the ground. Noise travels with the gas, so billows turn over instead of swimming. */
+struct FRVBlast { float Cap; float Tube; float High; float Stem; float Foot; float Roll; float Swell; float Rise; float Heat; float Thin; };
+float RV_BlastDensity(Texture3D V, SamplerState S, float3 p, FRVBlast B, bool Fine, out float hot)
+{
+	hot = 0; float rho = length(p.xy) + 1e-4; float2 e = p.xy / rho, c = float2(rho - B.Cap, p.z - B.High); float dt = length(c) - B.Tube; float3 cp = p - float3(0, 0, B.High + B.Tube * .10); float dc = length(cp * float3(1, 1, 1.18)) - (B.Cap * .86 + B.Tube * .62);
+	float d = RV_SMin(dt, dc, B.Tube * .5 + .02); if (B.Stem > .001) d = RV_SMin(d, max(rho - B.Stem * (1 + 1.1 * exp(-max(p.z, 0) / (B.Stem * 1.3 + .02))), p.z - B.High), .16); if (B.Foot > .01) d = RV_SMin(d, length(float2(max(rho - B.Foot * .72, 0), p.z * 1.5)) - B.Foot * .26, .14);
+	float amp = B.Tube * .70 + .05; if (d > amp) return 0;
+	float w = exp(-dot(c, c) / (B.Tube * B.Tube * 1.7 + .001)) * smoothstep(0, .5, rho / (B.Cap + .02)); float sn, cs; sincos(B.Roll * w, sn, cs); float2 r = float2(c.x * cs + c.y * sn, c.y * cs - c.x * sn); float3 q = float3(e * (B.Cap + r.x), B.High + r.y - B.Rise) / B.Swell;
+	float lob = Texture3DSampleLevel(V, S, q * .30 + .61, 0).x; float4 n = Texture3DSampleLevel(V, S, q * .74 + float3(.13, .41, .27), 0); float4 m = Texture3DSampleLevel(V, S, q * 2.1 + n.z * .10, 0); float bill = lob * .30 + n.x * .34 + m.x * .22; if (Fine) { float4 f = Texture3DSampleLevel(V, S, q * 5.6 + m.z * .06, 0); bill += f.y * .14 + (f.x - .5) * .06; } else bill += .07;
+	float den = saturate((-d / amp + (bill - .50) * 2.7 - B.Thin) * 2.2); hot = B.Heat * saturate(1.38 - bill * 1.75 + saturate(-d / amp) * .55 - den * .12) * smoothstep(-.1, .35, p.z + .25); return den;
+}
+float4 RV_Blast(Texture3D V, SamplerState S, float3 Ro, float3 Rd, float tMax, FRVBlast B, float3 Sun, float3 SunCol, float3 Amb, float3 Dark, float3 Pale, float3 Ink, float3 Body, float3 Hot, float Gain, int N, float J)
+{
+	float top = B.High + B.Tube * 1.7 + .1, rad = max(B.Cap + B.Tube * 1.7, B.Foot * 1.1) + .1; float3 o = Ro; float a = max(dot(Rd.xy, Rd.xy), 1e-5), b = dot(o.xy, Rd.xy), h = b * b - a * (dot(o.xy, o.xy) - rad * rad); if (h <= 0) return float4(0, 0, 0, 1); h = sqrt(h); float t0 = (-b - h) / a, t1 = (-b + h) / a;
+	float iz = 1 / (abs(Rd.z) < 1e-4 ? 1e-4 : Rd.z); float z0 = (-.12 - o.z) * iz, z1 = (top - o.z) * iz; t0 = max(max(t0, min(z0, z1)), 0); t1 = min(min(t1, max(z0, z1)), tMax); if (t1 <= t0) return float4(0, 0, 0, 1);
+	float st = (t1 - t0) / N, t = t0 + st * J, T = 1; float3 col = 0; float mu = dot(Rd, Sun); float ph = .62 + .75 * pow(saturate(mu * .5 + .5), 4);
+	[loop] for (int i = 0; i < N; ++i, t += st)
+	{
+		float3 p = o + Rd * t; float hot; float d = RV_BlastDensity(V, S, p, B, true, hot); if (d < .004) continue;
+		float hx, od = 0; od += RV_BlastDensity(V, S, p + Sun * .07, B, false, hx) * .8; od += RV_BlastDensity(V, S, p + Sun * .22, B, false, hx) * 1.5; float up = RV_BlastDensity(V, S, p + float3(0, 0, .13), B, false, hx);
+		float sh = exp(-od * 1.7); float3 alb = lerp(Dark, Pale, saturate(.25 + p.z * .10 - B.Heat * .25)); float3 e = alb * (SunCol * sh * ph + Amb * (1 - up * .72)); e += RV_Heat(saturate(hot), Ink, Body, Hot, Gain) * saturate(hot * 1.7) + Body * B.Heat * .16 * (1 - d * .6);
+		float al = 1 - exp(-d * st * 15); col += T * al * e; T *= 1 - al; if (T < .015) { T = 0; break; }
+	}
+	return float4(col, T);
+}
+/** The stylised explosion: one hard surface built from big round billows and tongues of flame. Returns the field (inside > 0); bill is how deep into a crease the point lies. */
+struct FRVToon { float Cap; float Tube; float High; float Stem; float Foot; float Roll; float Swell; float Rise; float Heat; float Thin; float Spike; float Lick; };
+float RV_ToonField(Texture3D V, SamplerState S, float3 p, FRVToon B, out float bill)
+{
+	bill = .5; float rho = length(p.xy) + 1e-4; float2 e = p.xy / rho, c = float2(rho - B.Cap, p.z - B.High); float dt = length(c) - B.Tube; float dc = length((p - float3(0, 0, B.High + B.Tube * .10)) * float3(1, 1, 1.12)) - (B.Cap * .86 + B.Tube * .62); float d = RV_SMin(dt, dc, B.Tube * .5 + .02);
+	if (B.Stem > .001) d = RV_SMin(d, max(rho - B.Stem * (1 + 1.1 * exp(-max(p.z, 0) / (B.Stem * 1.3 + .02))), p.z - B.High), .16); if (B.Foot > .01) d = RV_SMin(d, length(float2(max(rho - B.Foot * .72, 0), p.z * 1.5)) - B.Foot * .26, .14);
+	float amp = B.Tube * .70 + .05; if (d > amp * (1.1 + B.Spike * 2.2 + B.Lick * 1.2)) return -1;
+	float w = exp(-dot(c, c) / (B.Tube * B.Tube * 1.7 + .001)) * smoothstep(0, .5, rho / (B.Cap + .02)); float sn, cs; sincos(B.Roll * w, sn, cs); float2 r = float2(c.x * cs + c.y * sn, c.y * cs - c.x * sn); float3 q = float3(e * (B.Cap + r.x), B.High + r.y - B.Rise) / B.Swell;
+	bill = Texture3DSampleLevel(V, S, q * .46 + float3(.13, .41, .27), 0).x * .64 + Texture3DSampleLevel(V, S, q * .46 + float3(.63, .11, .77), 0).y * .22 + Texture3DSampleLevel(V, S, q * .36 + float3(.3, .8, .5), 0).z * .14; float f = -d / amp + (bill - .56) * 2;
+	float3 u = normalize(p - float3(0, 0, B.High) + 1e-4); if (B.Spike > .001) f += (max(Texture3DSampleLevel(V, S, u * .40 + float3(.31, .77, .15), 0).x - .55, 0) * 5 - .55) * B.Spike * 1.9;
+	if (B.Lick > .001) f += (Texture3DSampleLevel(V, S, float3(q.xy * .95, q.z * .20) + float3(.7, .2, 0), 0).z - .52) * B.Lick * 3 * saturate(u.z + .25);
+	if (B.Thin > 0) { float4 g = Texture3DSampleLevel(V, S, (p - float3(0, 0, B.Rise)) * .62 / B.Swell + float3(.4, .9, .1), 0); f = min(f, (g.z * .75 + g.w * .25 - B.Thin) * 2.2); }
+	return f;
+}
+/** Marches the explosion to its surface. rgb and coverage; t comes back as the distance, in units of its size, so whoever draws dust next knows what is behind what. */
+float4 RV_Toon(Texture3D V, SamplerState S, float3 o, float3 D, inout float t, FRVToon B, float3 Sun, float3 Deep, float3 Body, float3 Light, float3 Hot, int N)
+{
+	float top = B.High + B.Tube * 2.6 + .2, rad = max(B.Cap + B.Tube * 2.6, B.Foot * 1.2) + .2; float a = max(dot(D.xy, D.xy), 1e-5), b = dot(o.xy, D.xy), h = b * b - a * (dot(o.xy, o.xy) - rad * rad); if (h <= 0) return 0; h = sqrt(h); float iz = 1 / (abs(D.z) < 1e-4 ? 1e-4 : D.z), z0 = (-.12 - o.z) * iz, z1 = (top - o.z) * iz;
+	float t0 = max(max((-b - h) / a, min(z0, z1)), 0), t1 = min(min((-b + h) / a, max(z0, z1)), t); if (t1 <= t0) return 0; float st = (t1 - t0) / N, q = t0, pf = -1, bl = .5; bool hit = false;
+	[loop] for (int i = 0; i < N; ++i) { float f = RV_ToonField(V, S, o + D * q, B, bl); if (f > 0) { q -= st * f / (f - pf + 1e-4); hit = true; break; } pf = f; q += st; } if (!hit) return 0;
+	t = q; float3 p = o + D * q; float x; float2 k = float2(.045, 0); float3 n = -normalize(float3(RV_ToonField(V, S, p + k.xyy, B, x) - RV_ToonField(V, S, p - k.xyy, B, x), RV_ToonField(V, S, p + k.yxy, B, x) - RV_ToonField(V, S, p - k.yxy, B, x), RV_ToonField(V, S, p + k.yyx, B, x) - RV_ToonField(V, S, p - k.yyx, B, x)) + 1e-5); RV_ToonField(V, S, p, B, bl);
+	float face = -dot(n, D), lum = dot(n, Sun) * .5 + .5; float e = B.Heat * (.22 + .80 * face + (.60 - bl) * .9) + (1 - min(B.Heat, 1)) * (lum * .60 + face * .10 - .06);
+	float3 c = lerp(Deep, Body, RV_Soft(e, .30, .15)); c = lerp(c, Light, RV_Soft(e, .62, .15)); c = lerp(c, Hot, RV_Soft(e, .98, .16)); c = lerp(lerp(Deep, Body, .35), c, RV_Soft(face, .16, .16)); c += Light * pow(1 - saturate(face), 3.2) * (.25 + .55 * saturate(B.Heat)); return float4(c, 1 - smoothstep(.38, .92, B.Thin)); // light gathers on the rim, there is no outline
+}
+/** A lotus petal of length L. s runs from root to tip, v from edge to edge, Open 0 = shut bud, 1 = bloom. The spine is an arc, so it bends without stretching. */
+float3 RV_Petal(float s, float v, float a, float k, float Open, float L, float t)
+{
+	float o = saturate(Open * 1.25 - k * .25 * (1 - Open)), over = max(Open - 1, 0); o = o * o * (3 - 2 * o); L *= 1 - .15 * k; float f0 = lerp(.90, .06 + .30 * k, o) - over * .25, f1 = lerp(1.70, .62 + .16 * k, o) - over * 1.5 + .05 * sin(t * 2.1 + a * 3 + k); f1 = abs(f1) < .02 ? .02 : f1;
+	float r = L * (.165 - .012 * k + (sin(f0 + f1 * s) - sin(f0)) / f1), z = L * (cos(f0) - cos(f0 + f1 * s)) / f1; float hw = L * (.225 + .035 * o) * pow(saturate(sin(3.14159 * pow(saturate(s * .985 + .012), .74))), .72) + L * (.035 * (1 - s) + .075 * (1 - s) * (1 - s) * (1 - s) * (1 - s)); r += v * L * .016 * (1 - o); z += v * v * hw * lerp(0, .55 - .25 * s, o) + sin(v * 9 + a * 5) * L * .006 * s * o;
+	float b = a + v * hw / max(r, L * .05) ; float3 shut = float3(cos(b) * r, sin(b) * r, z), wide = float3(cos(a) * r - sin(a) * v * hw, sin(a) * r + cos(a) * v * hw, z); return lerp(shut, wide, o);
+}
+/** A path through eighteen points (uniform cubic B-spline, 0..15): a long body is strung on it. */
+void RV_Spline(float3 K[18], float u, out float3 P, out float3 D)
+{
+	u = clamp(u, 0, 14.9995); int i = (int)u; float f = u - i, g = 1 - f; float3 a = K[i], b = K[i + 1], c = K[i + 2], d = K[i + 3];
+	P = (a * g * g * g + b * (3 * f * f * f - 6 * f * f + 4) + c * (-3 * f * f * f + 3 * f * f + 3 * f + 1) + d * f * f * f) / 6; D = ((b - a) * g * g + (c - b) * (1 + 2 * f * g) + (d - c) * f * f) * .5;
+}
+/** Where the slice that hangs Back centimetres behind the nose is, and how it is turned. Walks back by length, so the body never stretches. */
+float RV_SpineAt(float3 K[18], float Head, float Back, float Wave, float Time, out float3 C, out float3 T, out float3 R, out float3 U)
+{
+	float u = Head; float3 P, D; [unroll] for (int i = 0; i < 6; ++i) { RV_Spline(K, u, P, D); u -= Back / 6 / max(length(D), 60); } RV_Spline(K, u, P, D); T = normalize(D + 1e-3); float st = T.z * T.z; st *= st; float2 h = normalize(T.xy * (1 - st) + float2(.1, -1) * st * 1.2 + 1e-4); R = float3(-h.y, h.x, 0); R = normalize(R - T * dot(R, T)); U = cross(T, R); float bk = clamp(dot(-P.xy, R.xy) * .00032, -.7, .7) * (1 - st), sb, cb; sincos(bk, sb, cb); float3 R0 = R; R = R0 * cb - U * sb; U = U * cb + R0 * sb;
+	float w = saturate((Back - 250) / 900); C = P + (R * sin(Back * .0052 - Time * 5.5) + U * .7 * cos(Back * .0044 - Time * 4.6)) * Wave * w; return u;
+}
+/** Curtains of light: folded sheets marched upwards, all analytic so nothing bands when it fills the sky. */
+float3 RV_Aurora(float3 D, float Time, float J, float3 Low, float3 High)
+{
+	float3 c = 0; if (D.z < .04) return c; float2 b = D.xy / (D.z * .75 + .18); const int N = 26;
+	[loop] for (int i = 0; i < N; ++i)
+	{
+		float f = (i + J) / N; float2 p = b * (1 + f * .62); float t = Time * .11; float2 q = p + float2(sin(p.y * 1.3 + t) + .5 * sin(p.y * 2.9 - t * 1.4 + p.x), sin(p.x * .9 - t * .8) * .8 + .35 * sin(p.x * 2.3 + t)) * .55;
+		float s = sin(q.y * 1.55 + q.x * .42 + .6 * sin(q.x * 1.1)); float curtain = pow(saturate(1 - abs(s)), 11); float ray = .45 + .55 * sin(q.x * 23 + sin(q.x * 9.1 + t * 3) * 2.2) * sin(q.x * 11.3 - t * 5); float patch = smoothstep(-1.1, .55, sin(q.x * .55 + 1.7 * t) + .4 * sin(q.x * 1.31 - q.y * .4));
+		c += curtain * ray * patch * lerp(Low, High, smoothstep(.12, .85, f)) * exp(-f * 2.1) * smoothstep(0, .06, f);
+	}
+	return c / N * 30 * smoothstep(.04, .22, D.z);
+}
+/** Photographic starfield: power-law magnitudes, blackbody colour, a dusty galactic band. */
+float3 RV_Stars(Texture2D T, SamplerState S, float3 D, float Time, float Alive, float px)
+{
+	float3 c = 0; float3 a = abs(D); float2 uv; float f; if (a.z >= a.x && a.z >= a.y) { uv = D.xy / a.z; f = D.z > 0 ? 0 : 1; } else if (a.x >= a.y) { uv = D.yz / a.x; f = D.x > 0 ? 2 : 3; } else { uv = D.xz / a.y; f = D.y > 0 ? 4 : 5; }
+	float3 gN = normalize(float3(.42, -.58, .40)); float gl = dot(D, gN); float3 gx = normalize(cross(gN, float3(0, 0, 1))), gy = cross(gN, gx); float2 gp = float2(atan2(dot(D, gy), dot(D, gx)) * .48, gl * 1.5); float4 n = Texture2DSampleLevel(T, S, gp, 0), n2 = Texture2DSampleLevel(T, S, gp * 3.1 + n.r * .08, 0); float band = exp(-gl * gl * 13); float dust = RV_Smooth(.36, .74, n.g * .55 + n2.r * .5) * exp(-pow((gl + (n.a - .5) * .12) * 8.5, 2));
+	c += band * (.35 + .65 * n2.g) * (float3(.040, .042, .062) + float3(.044, .040, .042) * exp(-gl * gl * 60)) * (1 - dust * .86) * Alive;
+	[unroll] for (int k = 0; k < 3; ++k)
+	{
+		float sc = 38. * (1 << k); float2 q = uv * sc, i = floor(q), w = q - i - .5; float3 h = RV_Hash3(dot(i, float2(7.13, 157.7)) + f * 311.7 + k * 57.3), g = RV_Hash3(h.x * 917.1 + 3.1); float den = .085 + .26 * band; float on = step(1 - den, h.y); float2 o = (g.xy - .5) * .7; float mag = pow(h.z, 14) * 22 + pow(g.z, 4) * .42; float r = length(w - o) / (sc * px); float tw = 1 + .35 * sin(Time * (2 + 7 * h.x) + h.z * 60) * saturate(1.4 - a.z);
+		float die = saturate((Alive * 1.05 - h.x) * 24); c += on * die * mag * tw * (exp(-r * r * .9) + .012 * mag / (1 + r * r * .8) * step(r, 9)) * lerp(float3(1, .84, .70), float3(.70, .83, 1), saturate(g.x * 1.6)) * .6;
+	}
+	return c;
+}
+/** Where a spirit sword is and where it points. Its own frame: x towards the target, D away. K: x = place in the fan (-1..1), y random, z = the moment it goes, w = the moment it is born. */
+void RV_Phantom(float4 K, float t, float D, float Fly, out float3 P, out float3 F)
+{
+	float a = K.x * 1.75 + .10 * sin(t * 1.3 + K.y * 6), sn, cs; sincos(a, sn, cs); float bob = sin(t * 2.6 + K.y * 40) * 5, grow = RV_Grow(t - K.w, .42); float3 out_ = float3(0, sn, cs);
+	float3 seat = float3(-62, 0, 142) + out_ * (118 + bob) * lerp(.35, 1, grow), hit = float3(D + (K.y - .5) * 40, sin(K.y * 61) * 52, 92 + 58 * sin(K.y * 113)); float3 rest = normalize(out_ + float3(.42, 0, .05));
+	float3 b = seat + float3(D * .30, 0, 0) + out_ * (130 + D * .06), way = normalize(b - seat); float w = RV_Smooth(-.24, -.03, t - K.z); w = saturate(w); float back = sin(saturate((t - K.z + .24) / .24) * 3.14159) * 46;
+	float x = saturate((t - K.z) / Fly); x = x * (.35 + .65 * x); float i = 1 - x; P = i * i * seat + 2 * i * x * b + x * x * hit; float3 v = 2 * i * (b - seat) + 2 * x * (hit - b); F = normalize(lerp(rest, normalize(v), w)); P -= F * (back * step(t, K.z) + 118 * x); // the point is what arrives, not the hilt
+	float s = max(t - K.z - Fly, 0); if (s > 0) { float q = sin(s * 85) * exp(-s * 9) * .05; F = normalize(F + float3(0, q, q * .6)); }
+}
+void RV_Basis(float3 F, float Roll, out float3 R, out float3 U) { R = normalize(cross(float3(0, 0, 1), F) + float3(0, 1e-3, 0)); U = cross(F, R); float s, c; sincos(Roll, s, c); float3 r = R * c + U * s; U = U * c - R * s; R = r; }
+/** People baked by body.py: one bone of one frame, blended between frames by the sampler. Range is +-320 cm. */
+float3 RV_QRot(float4 q, float3 v) { float3 t = 2 * cross(q.xyz, v); return v + q.w * t + cross(q.xyz, t); }
+void RV_BonePose(Texture2D T, SamplerState S, float Bone, float Row, float Rows, out float4 Q, out float3 P)
+{
+	float v = (Row + .5) / Rows; Q = normalize(T.SampleLevel(S, float2((Bone + .5) / 26, v), 0) * 2 - 1); P = T.SampleLevel(S, float2((Bone + 13.5) / 26, v), 0).xyz * 640 - 320;
+}
+/** One warrior's life. K: x = when it rises, y = its first blow, z = the side it comes from, w = chance. Gives the row it plays now, the row it came from, how far between, where it stands, where it looks, how fast it goes. Clip rows are laid out by body.py. */
+void RV_Warrior(float4 K, float t, float3 Home, float3 Prey, float3 Master, float Size, float Again, float BowAt, float Lord, float4 Rows0, float4 Rows1, float4 Rows2, out float Row, out float Was, out float Mix, out float3 At, out float3 Face, out float Rush)
+{
+	// Rows0: Rise Idle Run Bow, Rows1: Leap Sweep Spin -, Rows2: LordRise LordIdle LordStrike -
+	float3 toPrey = Prey - Home; toPrey.z = 0; At = Home; Face = normalize(toPrey + float3(.01, 0, 0)); Rush = 0; Mix = 1; float age = t - K.x; float idle = Lord > .5 ? Rows2.y : Rows0.y, riseLen = Lord > .5 ? 2.6 : 1.7, riseRow = Lord > .5 ? Rows2.x : Rows0.x;
+	Row = age < riseLen ? riseRow + max(age, 0) * 30 : idle + frac((age + K.w * 2) / 2.4) * 72; Was = Row;
+	float kind = floor(K.w * 2.999), len = Lord > .5 ? 2.6 : kind > .5 && kind < 1.5 ? .95 : 1.05, hit = Lord > .5 ? 1.62 : kind < .5 ? .47 : kind < 1.5 ? .30 : .43, clip = Lord > .5 ? Rows2.z : kind < .5 ? Rows1.x : kind < 1.5 ? Rows1.y : Rows1.z;
+	float3 from = Home; float speed = 4200;
+	[unroll] for (int i = 0; i < 2; ++i)
+	{
+		if (i == 1 && (Lord > .5 || Again <= 0)) break;
+		float th = K.y + i * Again, a = K.z + i * (2.2 + K.w * 1.7), sn, cs; sincos(a, sn, cs); float3 d = float3(cs, sn, 0); float near_ = Lord > .5 ? 175 * Size : 105 * Size; float3 mark = Prey - d * near_, start = Prey - d * (near_ + 420), past = Prey + d * (Lord > .5 ? -near_ : 360 + 220 * K.w);
+		if (Lord > .5) { float u = t - (th - hit); if (u > 0) { float g = RV_Smooth(.45, 1.45, u); float3 way = mark - from; way.z = 0; At = lerp(from, mark, g); Rush = g * (1 - g) * 4; Face = normalize(lerp(Face, normalize(way), RV_Smooth(0, .4, u))); Row = clip + min(u, len) * 30; Was = idle; Mix = saturate(u / .2); } break; }
+		float3 run = start - from; run.z = 0; float dist = length(run), lead = hit + .02, t0 = th - lead - dist / speed; if (t < t0) { if (i == 1) { Face = normalize(lerp(Face, normalize(Prey - from + .01), RV_Smooth(0, .3, t - (K.y + .7)))); Row = idle + frac((age + K.w * 2) / 2.4) * 72; Was = Row; At = from; } break; }
+		if (t < th - lead) { float u = t - t0; float3 dirn = run / max(dist, 1); float bend = sin(saturate(speed * u / max(dist, 1)) * 3.14159) * (K.w - .5) * min(dist * .55, 620); At = from + dirn * speed * u + float3(-dirn.y, dirn.x, 0) * bend; At.z += sin(saturate(speed * u / max(dist, 1)) * 3.14159) * 60 * frac(K.w * 7.3); Face = normalize(run + .01); Row = Rows0.z + frac(u / .40 + K.w) * 16.8; Was = idle; Mix = saturate(u / .12); Rush = RV_Smooth(0, .15, u); }
+		else { float u = t - (th - hit); At = u < 0 ? start : u < hit ? lerp(start, mark, pow(u / hit, 1.6)) : lerp(mark, past, 1 - pow(saturate(1 - (u - hit) / .38), 2.5)); Face = d; Rush = u < hit + .3 ? 1.4 : saturate(1 - (u - hit - .3) / .25); if (u < len) { Row = clip + max(u, 0) * 30; Was = Rows0.z + 8; Mix = saturate((u + .05) / .1); } else { Row = idle + frac((age + K.w * 2) / 2.4) * 72; Was = clip + len * 30; Mix = saturate((u - len) / .25); } from = past; }
+	}
+	if (Lord < .5 && BowAt > 0 && t > BowAt + K.w * .25) { float u = t - BowAt - K.w * .25; Was = Row; Row = Rows0.w + min(u, 1.2) * 30; Mix = saturate(u / .3); float3 home = Master - At; home.z = 0; Face = normalize(lerp(Face, normalize(home + .01), RV_Smooth(0, .35, u))); }
+}
+// ==== the master ====
+float3 RV_QTurn(float4 q, float3 v) { return v + 2 * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
+void RV_MsBone(Texture2D T, SamplerState S, float Bone, float Row, float Rows, float Bones, out float4 Q, out float3 P)
+{
+	float w = Bones * 3, v = (Row + .5) / Rows; Q = T.SampleLevel(S, float2((Bone + .5) / w, v), 0) * 2 - 1; float3 hi = round(T.SampleLevel(S, float2((Bone + Bones + .5) / w, v), 0).xyz * 255), lo = round(T.SampleLevel(S, float2((Bone + 2 * Bones + .5) / w, v), 0).xyz * 255); P = ((hi * 256 + lo) / 65535 - .5) * 640;
+}
+/** Skin with four bones from the baked performance. B = packed bone pairs, W = weights, t = seconds. Row 0 of the texture is where the joints are at rest. */
+void RV_Master(Texture2D T, SamplerState S, float2 B, float4 W, float t, float Rows, float Bones, inout float3 P, inout float3 N, inout float3 Tn)
+{
+	float4 b = float4(fmod(round(B.x), 128), floor(round(B.x) / 128), fmod(round(B.y), 128), floor(round(B.y) / 128)); W /= max(dot(W, 1), 1e-4); float f = clamp(t * 30, 0, Rows - 2.001) + 1, r = floor(f), u = f - r; float3 p0 = 0, n0 = 0, t0 = 0;
+	[loop] for (int i = 0; i < 4; ++i) { if (W[i] < .004) continue; float4 q0, q1, qj; float3 a0, a1, j; RV_MsBone(T, S, b[i], r, Rows, Bones, q0, a0); RV_MsBone(T, S, b[i], r + 1, Rows, Bones, q1, a1); RV_MsBone(T, S, b[i], 0, Rows, Bones, qj, j); float4 q = normalize(lerp(q0, q1 * (dot(q0, q1) < 0 ? -1 : 1), u)); p0 += W[i] * (RV_QTurn(q, P - j) + j + lerp(a0, a1, u)); n0 += W[i] * RV_QTurn(q, N); t0 += W[i] * RV_QTurn(q, Tn); }
+	P = p0; N = normalize(n0 + 1e-6); Tn = normalize(t0 + 1e-6);
+}
+/** A cut in the air that has been pulled open. p = across and up in cm, on its plane. Returns cm inside the opening (negative outside). Everybody who has to know its shape asks here. */
+float RV_Tear(Texture2D T, SamplerState S, float2 p, float Open, float Grow)
+{
+	float2 c = p - float2(0, 128); float sn, cs; sincos(-.20, sn, cs); c = float2(c.x * cs - c.y * sn, c.x * sn + c.y * cs); float hh = 188 * max(Grow, .001); float h = (c.y - 188 * (1 - Grow)) / hh; if (abs(h) >= 1) return -length(float2(c.x, (abs(h) - 1) * hh)) - 1;
+	float4 a = T.SampleLevel(S, float2(h * .33 + .17, .31), 0), b = T.SampleLevel(S, float2(h * 1.30 + .4, .73), 0), d = T.SampleLevel(S, float2(h * 2.1, .12), 0); float side = c.x > 0 ? 1 : -1; float w = 74 * Open * pow(1 - h * h, .72) * (.80 + .34 * a.a + .16 * side * (a.g - .5)); float jag = ((b.a - .5) * 13 + (d.g - .5) * 7 * saturate((1 - abs(h)) * 9) + side * (b.r - .5) * 9) * saturate(Open * 2.5) * saturate((1 - abs(h)) * 5); return w + jag + .75 * saturate(Grow * 20) - abs(c.x + (a.r - .5) * 10 * saturate(Open * 2));
+}
+/** Is a point of a body that stands beyond the plane x = PlaneX (in the space of the one who came through it) seen? Only through the opening. All in cm of that space. Cam and P likewise. */
+bool RV_TearHides(Texture2D T, SamplerState S, float3 Cam, float3 P, float PlaneX, float Open, float Grow)
+{
+	if (P.x <= PlaneX) return false; if (Cam.x >= PlaneX) return true; float u = (PlaneX - Cam.x) / max(P.x - Cam.x, 1e-3); float3 q = lerp(Cam, P, u); return RV_Tear(T, S, q.yz, Open, Grow) < 0;
+}
+// ==== burnt ground ====
+/** What a great fire leaves on ground. World space, one noise texture, works over any colour that is already there.
+ *  S = how burnt, 0..1. A soft mask is enough: noise eats its shore, so a round blast leaves a ragged burn. Age = seconds since it burnt; send 1000 for old ground.
+ *  Black glass in the middle, cracks that hold their ember for about ten seconds, a shore that burns outwards for four, grey ash that settles over the first half minute, and brown dried soil all round.
+ *  Nxy is added to the xy of a tangent-space normal (or of a world normal on flat ground). */
+void RV_Scorch(Texture2D T, SamplerState Sm, float3 P, float3 N, float Dist, float S, float Age, inout float3 Col, inout float Rough, inout float2 Nxy, inout float3 Glow, float Heat)
+{
+	S = saturate(S); if (S <= .003) return;
+	float3 w3 = abs(N); float2 p = w3.z > .55 ? P.xy : w3.x > w3.y ? P.yz : P.xz; float far = saturate((Dist - 1500) / 9000);
+	float4 a = Texture2DSample(T, Sm, p / 2300), b = Texture2DSample(T, Sm, p / 610 + (a.rg - .5) * .22), c = Texture2DSample(T, Sm, float2(p.x * .8 - p.y * .6, p.x * .6 + p.y * .8) / 170);
+	float v = S + ((a.a - .5) * 1.1 + (b.g - .5) * .8 + (c.a - .5) * .28) * 1.7 * S * (1 - S); float burnt = RV_Smooth(.40, .56, v), dry = RV_Smooth(.06, .44, v) * (1 - burnt);
+	// plates of baked earth
+	float2 q = p / 118 + (b.rg - .5) * .9, qi = floor(q), qf = q - qi; float d1 = 9, d2 = 9; float2 to = 0; float id = 0;
+	[unroll] for (int j = -1; j <= 1; ++j) [unroll] for (int i = -1; i <= 1; ++i) { float3 h3 = RV_Hash3(dot(qi + float2(i, j), float2(1.31, 5.17))); float2 r_ = float2(i, j) + h3.xy * .84 - qf; float e_ = dot(r_, r_); if (e_ < d1) { d2 = d1; d1 = e_; to = r_; id = h3.z; } else if (e_ < d2) d2 = e_; }
+	float gap = sqrt(d2) - sqrt(d1), wide = lerp(.10, .22, b.a); float crack = (1 - RV_Smooth(wide * .25, wide, gap)) * RV_Smooth(.34, .56, a.g * .55 + b.r * .45) * burnt * (1 - far * .7);
+	float ash = burnt * RV_Smooth(.50, .74, b.a * .55 + c.g * .35 + a.r * .22 + .13 * saturate(Age / 30)) * (1 - crack);
+	float l = dot(Col, float3(.3, .59, .11)); float3 baked = lerp(Col, l * float3(1.25, .82, .50) + float3(.020, .012, .006), .75) * .62; Col = lerp(Col, baked, dry);
+	float3 coal = lerp(float3(.0085, .0075, .0072), float3(.036, .030, .027), saturate(c.g * .7 + b.g * .5 - .25)) * lerp(.75, 1.2, id); Col = lerp(Col, coal, burnt); Col = lerp(Col, float3(.205, .192, .182) * lerp(.55, 1.05, c.a), ash * .62); Col *= 1 - crack * .8;
+	Rough = lerp(Rough, lerp(.52, .97, saturate(ash * 1.3 + c.g * .5)), burnt); Nxy = lerp(Nxy, (c.rg - .5) * .55 - to * RV_Smooth(wide * 2.2, wide * .5, gap) * .9, burnt * (1 - far * .8));
+	// what is still alive in it
+	float cool = exp(-Age / 9), run = exp(-Age / 3.6); float breath = .82 + .18 * sin(P.x * .011 + P.y * .008 + a.a * 21 + Age * 2.3); float shore = exp(-pow((v - .47) / .050, 2)) * run * RV_Smooth(.25, .6, c.a * .6 + b.g * .5);
+	float skin = burnt * saturate(exp(-Age / 1.3) * 1.5 - .25 + (b.a - .5) * .9) * (1 - ash); float h = saturate(max(max(crack * cool * (.62 + .5 * b.g), shore * .95), skin * .62)) * breath; h *= RV_Smooth(.02, .14, h);
+	Glow += RV_Heat(h, 0, float3(1., .115, .010), float3(1., .66, .22), 4) * saturate(h * 2.4) * Heat;
+}
+/** One piece of the broken world. T = time since the blow (may run backwards: then everything finds its place again). C = its middle, V = its speed along x, both in cm. Rim = how far the breaking reaches. Gone = seconds since it left its place, 0 = still there. */
+float3 RV_Pane(float3 P, float2 C, float V, float Rnd, float T, float Rim, float Fall, inout float3 N, out float Gone)
+{
+	float r = length(C); float3 h = RV_Hash3(Rnd * 91.7 + 2.3); Gone = max(T - r / 5200 - .10 * h.x * saturate(r / 500), 0) * step(r, Rim * (.72 + .5 * h.y)); float K = 1.7, e = (1 - exp(-K * Gone)) / K; float2 n = C / max(r, 1);
+	float3 vel = float3(V, n * (240 + 980 * h.z * h.z) * (.45 + .55 * saturate(r / 300)) + float2(0, 90)); float3 at = vel * e + float3(V * .10, n * 10) * Gone - float3(0, 0, Fall) * Gone * Gone * (.5 + h.x); float3 ax = normalize(h.zxy - .5 + float3(0, .13, .02)); float an = (.5 + 1.7 * h.y) * (e * 1.3 + Gone * .10) * lerp(1.5, .55, saturate(r / 900)), s, c; sincos(an, s, c);
+	float3 p = P - float3(0, C); p = p * c + cross(ax, p) * s + ax * dot(ax, p) * (1 - c); N = N * c + cross(ax, N) * s + ax * dot(ax, N) * (1 - c); return p + float3(0, C) + at;
+}
+/** What is behind the painted world: deep night, a giant with its ring, and the light of a sun that has already gone behind it. D = view direction in the frame of the pane (x ahead). */
+float3 RV_Beyond(Texture2D T, SamplerState S, float3 D, float Time, float3 Lo, float3 Hi, float3 Lamp)
+{
+	float2 q = D.yz / max(D.x, .12); float4 a = Texture2DSampleLevel(T, S, q * .13 + .21, 0), b = Texture2DSampleLevel(T, S, q * .37 + a.rg * .30 + Time * .002, 0), d = Texture2DSampleLevel(T, S, q * 1.1 + b.rg * .2, 0); float fog = saturate(a.a * .9 + b.a * .7 - .52) * (.6 + .6 * d.g); float3 c = lerp(Lo, Hi, fog) + Lamp * .10 * pow(saturate(b.g * a.a * 2.2 - .42), 2);
+	[unroll] for (int i = 0; i < 3; ++i) { float2 s = q * (17 + 21 * i), f = frac(s) - .5; float3 h = RV_Hash3(dot(floor(s), float2(7.13, 157.7)) + i * 31); f -= (h.xy - .5) * .6; c += step(.80, h.z) * exp(-dot(f, f) * lerp(90, 420, frac(h.z * 31))) * (.5 + 11 * pow(frac(h.z * 57), 5)) * (.8 + .2 * sin(Time * 3 + h.x * 40)) * lerp(float3(1, .82, .66), float3(.72, .86, 1), h.x) * 1.6; }
+	float2 o = q - float2(.13, .30); float R = .33, r = length(o) / R; float2 lit = normalize(float2(-.80, .60)); float ca = .927, sa = .375; float2 e = float2(o.x * ca + o.y * sa, (-o.x * sa + o.y * ca) / .20); float er = length(e) / R; float ring = smoothstep(1.32, 1.36, er) * smoothstep(2.25, 2.10, er) * (.30 + .70 * saturate(sin(er * 41) * .5 + .4 + sin(er * 97) * .25)) * smoothstep(.02, .05, abs(er - 1.72)); bool front = -o.x * sa + o.y * ca < 0;
+	if (r < 1) { float z = sqrt(1 - r * r); float3 n = float3(-z, o / R); float2 sp = float2(atan2(dot(n.yz, float2(ca, sa)), z), dot(n.yz, float2(-sa, ca))); float4 g = Texture2DSampleLevel(T, S, float2(sp.x * .10 + Time * .003, sp.y * .55), 0), g2 = Texture2DSampleLevel(T, S, float2(sp.x * .35, sp.y * 2.1 + g.r * .12), 0); float sun = saturate(dot(n, normalize(float3(-.42, lit)))); float3 body = lerp(Hi * 3.2, Lamp * .85, saturate(g.a * .8 + g2.g * .5 - .30)); float sh = 1 - .7 * smoothstep(.05, .0, abs(sp.y + .16 * z) - .03); float air = pow(1 - z, 2.6); c = lerp(body * (.03 + 1.7 * sun * sun * sh), c, smoothstep(.985, 1., r)) + Lamp * air * sun * 2.2; }
+	else c += Lamp * exp(-(r - 1) * 15) * pow(saturate(dot(normalize(o), lit) * .6 + .4), 3) * 1.5;
+	float shade = saturate(1 - 1.5 * step(dot(o, lit), 0) * smoothstep(1.02, .94, abs(dot(o, float2(-lit.y, lit.x))) / R)); if (r > 1 || front) c = lerp(c, c * .5 + lerp(Lamp, Hi * 3, .35) * .85 * shade, ring * .85); return c;
+}
+/** The night whale on its leap: straight up out of the ground at the origin, over a half circle of radius R towards +x, straight down at 2R. Head = how far the nose has come. Shut closes the mouth. */
+void RV_Whale(float3 P, float Part, float JawW, float Tip, float Head, float R, float Shut, float Time, out float3 Q, out float3 T, out float3 U)
+{
+	float s, c; sincos(.60 * Shut * JawW, s, c); float2 j = P.xz - float2(-640, -25); P.xz = float2(j.x * c - j.y * s, j.x * s + j.y * c) + float2(-640, -25); float back = max(-P.x, 0), w = back / 2600; if (Part > .5 && Part < 1.5 && back < 1900) { float a = .34 * sin(Time * 1.5 - 1.2 * Tip) - .10; P.z += a * abs(P.y) * Tip; P.x -= 90 * Tip * Tip * cos(Time * 1.5); }
+	float wave = sin(back * .0021 - Time * 2.3) * 170 * w * w; float d = Head - back, f = clamp(d / R, 0, 3.14159265); float sf, cf; sincos(f, sf, cf); float3 C = d < 0 ? float3(0, 0, d) : f >= 3.1415 ? float3(2 * R, 0, -(d - 3.14159265 * R)) : float3(R * (1 - cf), 0, R * sf); T = float3(sf, 0, cf); U = float3(-cf, 0, sf); float nose = max(P.x, 0); Q = C + T * nose + U * (P.z + wave) + float3(0, 1, 0) * P.y;
+}
+/** Stars on a skin that know each other: jittered points, some joined by a thread. p in cells. Returns (stars, threads). */
+float2 RV_Constellation(float2 p, float Width, float Time)
+{
+	float2 o = 0; float2 i = floor(p);
+	[unroll] for (int k = 0; k < 9; ++k) { float2 a = i + float2(k % 3 - 1, k / 3 - 1); float3 h = RV_Hash3(dot(a, float2(7.13, 57.7)) + 3.1); float2 A = a + .5 + (h.xy - .5) * .8; float d = length(p - A); float on = step(.35, h.z); o.x += on * exp(-d * d / (Width * Width * (1.5 + 14 * h.z * h.z))) * (.6 + .4 * sin(Time * (1.5 + 3 * h.x) + h.y * 40));
+		[unroll] for (int q = 0; q < 2; ++q) { float2 b = a + (q ? float2(0, 1) : float2(1, 0)); float3 g = RV_Hash3(dot(b, float2(7.13, 57.7)) + 3.1); if (on < .5 || g.z < .35 || frac(h.x * 13 + q * .37) > .62) continue; float2 B = b + .5 + (g.xy - .5) * .8, e = B - A; float t = saturate(dot(p - A, e) / dot(e, e)); o.y = max(o.y, exp(-length(p - A - e * t) / (Width * .55))); } }
+	return o;
+}
+/** The puppeteer's hand. Bones are numbers from mesh_puppet.py. Curl 0 = straight, 1 = fist; Pluck -1..1 = which side of the hand pulls; Flip = -1 mirrors it. In and out in the frame of the hand. */
+static const float3 RV_PhBase[5] = { float3(-14, -118, -318), float3(-20, -40, -346), float3(-18, 40, -338), float3(-8, 114, -300), float3(-34, -138, -128) };
+static const float3 RV_PhDir[5] = { float3(0, -0.2079, -0.9781), float3(0, -0.06105, -0.9981), float3(0, 0.08716, -0.9962), float3(0, 0.2588, -0.9659), float3(0, -0.7193, -0.6947) };
+static const float3 RV_PhLen[5] = { float3(192, 132, 112), float3(218, 148, 118), float3(204, 138, 114), float3(164, 108, 94), float3(150, 118, 104) };
+float3 RV_PhBend(float3 v, float3 d, float3 n, float a) { float s, c; sincos(a, s, c); float x = -v.x, pd = dot(v, d), pn = dot(v, n); return n * pn + d * (pd * c - x * s) + float3(-1, 0, 0) * (pd * s + x * c); }
+void RV_PupHand(float2 Who, float Curl, float Pluck, float Time, float Flip, float Tilt, inout float3 P, inout float3 N)
+{
+	int f = (int)round(Who.x), g = (int)round(Who.y);
+	if (f < 5)
+	{
+		float3 d = RV_PhDir[f], L = RV_PhLen[f], n = normalize(cross(d, float3(1, 0, 0))); float play = .10 * sin(Time * 1.25 + f * 1.9) + .05 * sin(Time * 2.9 + f * 4.1); float pull = f == 4 ? .25 : saturate(1 - abs((f - 1.5) / 1.5 - Pluck) * .75) * abs(Pluck); float k = saturate(Curl + (play * .5 + pull * .55) * saturate(1.4 - Curl));
+		float3 a = f == 4 ? float3(-.10 + .55 * k, .20 + .75 * k, .15 + .85 * k) : float3(-.16 + 1.62 * k, .22 + 1.45 * k, .12 + 1.0 * k); float3 J1 = d * L.x, J2 = d * L.y; float3 p = P - RV_PhBase[f];
+		if (g == 0) { p = RV_PhBend(p, d, n, a.x); N = RV_PhBend(N, d, n, a.x); }
+		else { float3 o = RV_PhBend(J1, d, n, a.x); if (g == 1) { p = o + RV_PhBend(p - J1, d, n, a.x + a.y); N = RV_PhBend(N, d, n, a.x + a.y); } else { o += RV_PhBend(J2, d, n, a.x + a.y); float t = a.x + a.y + a.z; p = o + RV_PhBend(p - J1 - J2, d, n, t); N = RV_PhBend(N, d, n, t); } }
+		P = p + RV_PhBase[f];
+	}
+	P.y *= Flip; N.y *= Flip; float s, c; sincos(Tilt, s, c); P = float3(P.x * c + P.z * s, P.y, -P.x * s + P.z * c); N = float3(N.x * c + N.z * s, N.y, -N.x * s + N.z * c);
+}
+float3 RV_PhTip(int f, float Curl, float Pluck, float Time, float Flip, float Tilt) { float3 L = RV_PhLen[f], P = RV_PhBase[f] + RV_PhDir[f] * (L.x + L.y + L.z * 1.36), N = 0; RV_PupHand(float2(f, 2), Curl, Pluck, Time, Flip, Tilt, P, N); return P; }
+/** The grave king: jaw round its joint, head round the neck, all of him bowing from the hip. Angles in radians, W = (belongs to the head, to the jaw). Numbers from mesh_king.py, cm. */
+void RV_King(float2 W, float Jaw, float Nod, float Turn, float Lean, float Time, inout float3 P, inout float3 N)
+{
+	float s, c; if (W.y > .5) { sincos(Jaw, s, c); float2 h = float2(-24, -128), q = P.xz - h; P.xz = float2(q.x * c + q.y * s, -q.x * s + q.y * c) + h; N.xz = float2(N.x * c + N.z * s, -N.x * s + N.z * c); }
+	float w = W.x; if (w > .001) { float3 o = float3(-130, 0, -400); sincos((Nod + .012 * sin(Time * .9)) * w, s, c); float3 q = P - o; q.xz = float2(q.x * c + q.z * s, -q.x * s + q.z * c); N.xz = float2(N.x * c + N.z * s, -N.x * s + N.z * c); sincos((Turn + .016 * sin(Time * .63 + 1)) * w, s, c); q.xy = float2(q.x * c - q.y * s, q.x * s + q.y * c); N.xy = float2(N.x * c - N.y * s, N.x * s + N.y * c); P = q + o; }
+	float3 o = float3(-260, 0, -1700); float k = saturate((P.z - o.z) / 900); sincos((Lean + .010 * sin(Time * 1.15)) * k, s, c); float3 q = P - o; P = float3(q.x * c + q.z * s, q.y * (1 + .010 * sin(Time * 1.15) * k), -q.x * s + q.z * c) + o; N.xz = float2(N.x * c + N.z * s, -N.x * s + N.z * c);
+}
